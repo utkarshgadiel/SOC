@@ -1,465 +1,499 @@
 """
-detection/services/detection_pipeline.py
+Detection Pipeline for the Gadiel SOC Bhakti layer.
 
-Orchestrates the core Phase 1 detection pipeline:
-    Event → SigmaEngine (rule evaluation) → AlertService (alert creation)
-    → CorrelationEngine (incident grouping) → Incident | None
+``DetectionPipeline`` evaluates a persisted ``Event`` against all enabled
+Sigma rules stored in the ``sigma_rules`` table and produces one ``Alert``
+per matching rule.
 
-This is an internal service; it is called by EventIntakeService and should
-never be invoked directly by Anshika's API layer.
+Responsibilities:
+1. Load all enabled Sigma rules from the ``sigma_rules`` table (cached in
+   memory with a configurable TTL to avoid per-event database round-trips).
+2. Evaluate each rule against the Event using ``SigmaEvaluator``.
+3. For each match, call ``AlertService.create_alert`` to persist the Alert.
+4. Return the full list of produced Alerts to ``EventIntakeService``, which
+   then passes each Alert to ``CorrelationEngine.correlate``.
 
-Design notes
-------------
-- DetectionPipeline is responsible only for the Sigma-evaluate → create-alert
-  → correlate sequence.  Enrichment (MITRE, intel, risk scoring) is NOT
-  triggered here; that is the responsibility of EventIntakeService after
-  pipeline.process_event() returns, because enrichment is a post-correlation
-  concern (it operates on an Incident, not on individual Alerts).
-- Correlation is attempted on EVERY newly created Alert, not only when the
-  alert batch is fully assembled.  This mirrors the sequence diagram and
-  ensures a standalone Alert becomes part of a future Incident the moment a
-  correlated peer arrives, even if that peer is from a different event.
-- A SigmaEvaluationError from the engine is re-raised immediately; an error
-  during alert-creation or correlation for a single rule match is logged and
-  collected but does NOT abort processing of the remaining matches, so a
-  partial set of alerts is still better than no alerts.
+Error contract (matches ``API_SPEC.md``):
+    ``SigmaEvaluationError`` — rule evaluation failed (malformed rule or
+        engine error).  Propagates to ``EventIntakeService`` unchanged.
+
+Rule cache:
+    Rules are fetched from the database on first call and cached for
+    ``GADIEL_SIGMA_RULE_CACHE_TTL_SECONDS`` (default: 300).  The cache is
+    invalidated when the TTL expires or when ``invalidate_rule_cache`` is
+    called explicitly (e.g. after a rule update via the management API).
+
+Sigma evaluation:
+    Rule evaluation is performed by ``SigmaEvaluator`` (``detection/sigma/``),
+    which converts stored Sigma YAML into compiled match functions.  Each
+    compiled rule is a pure function: ``match(event_dict: dict) -> bool``.
+    The pipeline calls each compiled rule against ``event.model_dump()`` and
+    collects matches.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING
+import os
+import time
+from dataclasses import dataclass, field
 from uuid import UUID
 
-from schemas.alert import Alert
-from schemas.event import Event
-from schemas.incident import Incident
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
-# Forward-declared type imports for injected dependencies — prevents circular
-# imports while keeping the type checker happy.
-if TYPE_CHECKING:
-    from detection.correlation.correlation_engine import CorrelationEngine
-    from detection.rules.sigma_engine import SigmaEngine
-    from detection.services.alert_service import AlertService
+from detection.models.db import get_db_session
+from detection.models.orm import SigmaRuleORM
+from detection.services.alert_service import AlertService
+from detection.sigma.evaluator import SigmaEvaluator, SigmaEvaluatorError
+from schemas.alert import Alert
+from schemas.enums import Severity
+from schemas.event import Event
+from schemas.alert import SigmaRuleMatch
 
 logger = logging.getLogger(__name__)
 
+# ---------------------------------------------------------------------------
+# Typed exceptions (API_SPEC.md contract)
+# ---------------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# Typed exceptions
-# ---------------------------------------------------------------------------
 
 class SigmaEvaluationError(Exception):
-    """Raised when PySigma rule evaluation fails for an event.
+    """Raised when Sigma rule evaluation fails for a specific rule or event.
 
     Attributes:
-        event_id: The UUID of the event that triggered the failure.
-        cause: The underlying exception from the Sigma engine.
-    """
-
-    def __init__(self, event_id: UUID, cause: Exception) -> None:
-        self.event_id = event_id
-        self.cause = cause
-        super().__init__(
-            f"Sigma evaluation failed for event {event_id}: {cause}"
-        )
-
-
-class AlertCreationError(Exception):
-    """Raised when alert persistence fails for a specific rule match.
-
-    Not propagated to callers of process_event(); instead it is collected
-    and surfaced in the DetectionPipelineResult.alert_creation_errors list so
-    callers can decide whether partial results are acceptable.
-
-    Attributes:
-        event_id: The event being processed.
-        rule_id: The Sigma rule whose match triggered the alert.
-        cause: The underlying exception.
-    """
-
-    def __init__(self, event_id: UUID, rule_id: str, cause: Exception) -> None:
-        self.event_id = event_id
-        self.rule_id = rule_id
-        self.cause = cause
-        super().__init__(
-            f"Alert creation failed for event {event_id} / rule {rule_id}: {cause}"
-        )
-
-
-class CorrelationError(Exception):
-    """Raised when correlation fails for a specific alert.
-
-    Like AlertCreationError, this is not fatal to the pipeline run; the alert
-    remains standalone and correlation will be retried when the next alert
-    arrives for the same entity.
-
-    Attributes:
-        alert_id: The alert that could not be correlated.
-        cause: The underlying exception.
-    """
-
-    def __init__(self, alert_id: UUID, cause: Exception) -> None:
-        self.alert_id = alert_id
-        self.cause = cause
-        super().__init__(
-            f"Correlation failed for alert {alert_id}: {cause}"
-        )
-
-
-# ---------------------------------------------------------------------------
-# Result container
-# ---------------------------------------------------------------------------
-
-class DetectionPipelineResult:
-    """Aggregated output of a single DetectionPipeline.process_event() call.
-
-    Attributes:
-        alerts: All alerts successfully created from Sigma rule matches.
-        incident: The Incident created or updated by correlation, or None if
-            the new alerts did not yet reach the correlation threshold.
-        alert_creation_errors: Per-rule-match errors that did not abort the
-            run (see AlertCreationError docstring).
-        correlation_errors: Per-alert errors that did not abort the run (see
-            CorrelationError docstring).
+        event_id: UUID of the Event being evaluated.
+        rule_id: UUID of the rule that caused the failure; ``None`` if the
+            failure occurred before a specific rule was identified.
+        cause: The underlying exception from the Sigma evaluator.
     """
 
     def __init__(
         self,
-        alerts: list[Alert],
-        incident: Incident | None,
-        alert_creation_errors: list[AlertCreationError],
-        correlation_errors: list[CorrelationError],
+        message: str,
+        event_id: UUID,
+        cause: Exception,
+        rule_id: UUID | None = None,
     ) -> None:
-        self.alerts = alerts
-        self.incident = incident
-        self.alert_creation_errors = alert_creation_errors
-        self.correlation_errors = correlation_errors
+        super().__init__(message)
+        self.event_id = event_id
+        self.rule_id = rule_id
+        self.cause = cause
 
-    def has_partial_failures(self) -> bool:
-        """Returns True if any non-fatal errors occurred during this run."""
-        return bool(self.alert_creation_errors or self.correlation_errors)
 
-    def __repr__(self) -> str:
-        return (
-            f"DetectionPipelineResult("
-            f"alerts={len(self.alerts)}, "
-            f"incident={'yes' if self.incident else 'no'}, "
-            f"alert_errors={len(self.alert_creation_errors)}, "
-            f"correlation_errors={len(self.correlation_errors)})"
-        )
+# ---------------------------------------------------------------------------
+# Rule cache entry
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _CachedRule:
+    """A compiled Sigma rule held in the in-memory rule cache.
+
+    Attributes:
+        rule_id: UUID of the ``sigma_rules`` table row.
+        rule_name: Human-readable rule name.
+        rule_title: Sigma ``title`` field.
+        rule_severity: Severity declared in the rule.
+        tags: Sigma rule tags (e.g. ATT&CK technique IDs).
+        rule_version: Semantic version string.
+        mitre_technique_ids: ATT&CK technique IDs extracted from tags.
+        compiled: A compiled match callable — ``match(event_dict) -> bool``.
+        raw_yaml: The original Sigma YAML string (preserved for cache
+            invalidation comparison).
+    """
+
+    rule_id: UUID
+    rule_name: str
+    rule_title: str
+    rule_severity: Severity
+    tags: list[str]
+    rule_version: str
+    mitre_technique_ids: list[str]
+    compiled: object  # SigmaEvaluator.CompiledRule protocol
+    raw_yaml: str
+
+
+@dataclass
+class _RuleCache:
+    """Thread-safe (asyncio-safe) in-memory cache of compiled Sigma rules.
+
+    Attributes:
+        rules: List of compiled ``_CachedRule`` instances.
+        loaded_at: Unix timestamp when the cache was last populated.
+        ttl_seconds: Number of seconds before the cache is considered stale.
+    """
+
+    rules: list[_CachedRule] = field(default_factory=list)
+    loaded_at: float = 0.0
+    ttl_seconds: int = 300
+
+    def is_stale(self) -> bool:
+        """Return True if the cache has expired or was never loaded.
+
+        Returns:
+            ``True`` when ``time.monotonic() - loaded_at >= ttl_seconds``
+            or when ``loaded_at`` is 0.0 (never loaded).
+        """
+        return (time.monotonic() - self.loaded_at) >= self.ttl_seconds
+
+    def populate(self, rules: list[_CachedRule]) -> None:
+        """Replace the cached rules and reset the TTL clock.
+
+        Args:
+            rules: The new list of compiled rules to cache.
+        """
+        self.rules = rules
+        self.loaded_at = time.monotonic()
+
+    def invalidate(self) -> None:
+        """Force the cache to be considered stale on the next access."""
+        self.loaded_at = 0.0
 
 
 # ---------------------------------------------------------------------------
 # Pipeline
 # ---------------------------------------------------------------------------
 
-class DetectionPipeline:
-    """Orchestrates the Sigma evaluation → Alert creation → Correlation sequence.
 
-    This class is the single owner of the detection pipeline logic.
-    EventIntakeService injects it and calls process_event(); nothing else
-    in the codebase calls this directly.
+def _default_cache_ttl() -> int:
+    """Read the cache TTL from the environment.
+
+    Returns:
+        ``GADIEL_SIGMA_RULE_CACHE_TTL_SECONDS`` as an integer, or 300 if
+        the variable is unset or invalid.
+    """
+    raw = os.environ.get("GADIEL_SIGMA_RULE_CACHE_TTL_SECONDS", "300").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        logger.warning(
+            "GADIEL_SIGMA_RULE_CACHE_TTL_SECONDS is not a valid integer; "
+            "defaulting to 300 seconds.",
+            extra={"raw_value": raw},
+        )
+        return 300
+
+
+class DetectionPipeline:
+    """Evaluates a persisted Event against all enabled Sigma rules.
+
+    One instance is created per application lifetime (singleton in the DI
+    container).  The rule cache is instance-level so multiple test instances
+    do not share state.
 
     Args:
-        sigma_engine: Evaluates a persisted Event against all enabled Sigma
-            rules and returns a list of SigmaRuleMatch objects.
-        alert_service: Persists Alerts and manages their lifecycle.
-        correlation_engine: Attempts to group a new Alert with open Alerts for
-            the same entity, producing or updating an Incident.
-
-    Example::
-
-        pipeline = DetectionPipeline(
-            sigma_engine=sigma_engine,
-            alert_service=alert_service,
-            correlation_engine=correlation_engine,
-        )
-        result = await pipeline.process_event(event)
-        if result.incident:
-            await enrichment_service.enrich(result.incident)
+        alert_service: The ``AlertService`` used to persist matched Alerts.
+        evaluator: The ``SigmaEvaluator`` used to compile and run rules.
+            Injected to keep the pipeline testable with a mock evaluator.
     """
 
     def __init__(
         self,
-        sigma_engine: SigmaEngine,
         alert_service: AlertService,
-        correlation_engine: CorrelationEngine,
+        evaluator: SigmaEvaluator,
     ) -> None:
-        self._sigma_engine = sigma_engine
         self._alert_service = alert_service
-        self._correlation_engine = correlation_engine
-
-    # ------------------------------------------------------------------
-    # Public API (matches API_SPEC.md contract exactly)
-    # ------------------------------------------------------------------
+        self._evaluator = evaluator
+        self._cache = _RuleCache(ttl_seconds=_default_cache_ttl())
+        # Asyncio lock prevents concurrent cache refreshes under load.
+        self._cache_lock: asyncio.Lock = asyncio.Lock()
 
     async def process_event(self, event: Event) -> list[Alert]:
-        """Evaluates a persisted Event against all enabled Sigma rules and
-        produces Alerts for each match.
-
-        This is the API_SPEC.md contract method.  For callers that also need
-        the correlation result or partial-failure details, use
-        process_event_full() instead.
+        """Evaluate a persisted Event against all enabled Sigma rules.
 
         Args:
-            event: A persisted Canonical Event (schemas.event.Event).
-                The event MUST already be persisted — this method does not
-                write the event itself, only the Alerts it produces.
+            event: A persisted ``schemas.event.Event``.
 
         Returns:
-            list[Alert]: Zero or more Alerts created from Sigma matches.
-                An empty list means no enabled rule matched.
+            ``list[Alert]``: zero or more ``Alert`` instances (one per
+            matching rule).  Returns an empty list if no rule matched.
 
         Raises:
-            SigmaEvaluationError: The Sigma engine could not evaluate the
-                event against the loaded rule set (e.g. malformed rule YAML,
-                engine internal error).  Individual alert-creation or
-                correlation failures are logged but do NOT raise; use
-                process_event_full() if you need to inspect those.
+            SigmaEvaluationError: Rule compilation or evaluation failed
+                (malformed rule YAML or evaluator engine error).
         """
-        result = await self._run_pipeline(event)
-        return result.alerts
+        log_ctx: dict = {
+            "event_id": str(event.event_id),
+            "log_source": event.log_source,
+            "event_type": event.event_type,
+        }
+        logger.debug("Processing event through detection pipeline.", extra=log_ctx)
 
-    async def process_event_full(self, event: Event) -> DetectionPipelineResult:
-        """Extended variant of process_event() that returns the full pipeline
-        result, including the correlated Incident (if any) and any non-fatal
-        per-rule or per-alert errors.
+        rules = await self._get_rules()
+        if not rules:
+            logger.debug("No enabled Sigma rules found; skipping evaluation.", extra=log_ctx)
+            return []
 
-        EventIntakeService uses this method so it can forward the Incident to
-        the enrichment stage and surface partial failures to its caller.
+        event_dict = event.model_dump(mode="json")
+        matches: list[Alert] = []
 
-        Args:
-            event: A persisted Canonical Event.
-
-        Returns:
-            DetectionPipelineResult: Contains alerts, incident, and any
-                non-fatal error lists.
-
-        Raises:
-            SigmaEvaluationError: Same semantics as process_event().
-        """
-        return await self._run_pipeline(event)
-
-    # ------------------------------------------------------------------
-    # Internal pipeline steps
-    # ------------------------------------------------------------------
-
-    async def _run_pipeline(self, event: Event) -> DetectionPipelineResult:
-        """Core pipeline execution.  Called by both public methods.
-
-        Steps:
-        1. Evaluate the event against all enabled Sigma rules.
-        2. For each rule match, create an Alert (errors collected, not raised).
-        3. For each successfully created Alert, attempt correlation (errors
-           collected, not raised).
-        4. Return the aggregated DetectionPipelineResult.
-
-        Args:
-            event: A persisted Canonical Event.
-
-        Returns:
-            DetectionPipelineResult
-
-        Raises:
-            SigmaEvaluationError: Propagated immediately from step 1.
-        """
-        log_ctx: dict[str, object] = {"event_id": str(event.event_id)}
-
-        # ---- Step 1: Sigma rule evaluation --------------------------------
-        logger.debug(
-            "Starting Sigma evaluation",
-            extra={**log_ctx, "source": event.source, "event_type": event.event_type},
-        )
-
-        try:
-            rule_matches = await self._sigma_engine.evaluate(event)
-        except Exception as exc:
-            logger.error(
-                "Sigma evaluation failed",
-                extra={**log_ctx, "error": str(exc)},
-                exc_info=True,
-            )
-            raise SigmaEvaluationError(event_id=event.event_id, cause=exc) from exc
-
-        if not rule_matches:
-            logger.debug("No Sigma rules matched", extra=log_ctx)
-            return DetectionPipelineResult(
-                alerts=[],
-                incident=None,
-                alert_creation_errors=[],
-                correlation_errors=[],
-            )
+        for cached_rule in rules:
+            alert = await self._evaluate_rule(cached_rule, event, event_dict)
+            if alert is not None:
+                correlation_engine = getattr(self, "_correlation_engine", None)
+                if correlation_engine is not None:
+                    incident = await correlation_engine.correlate(alert)
+                    if incident is not None:
+                        alert = alert.model_copy(update={"incident_id": incident.incident_id})
+                matches.append(alert)
 
         logger.info(
-            "Sigma rules matched",
-            extra={**log_ctx, "match_count": len(rule_matches)},
-        )
-
-        # ---- Step 2: Alert creation (per-match, non-fatal on individual errors)
-        alerts: list[Alert] = []
-        alert_creation_errors: list[AlertCreationError] = []
-
-        # Create alerts concurrently — each is an independent DB write.
-        alert_tasks = [
-            self._create_alert_safe(event=event, match=match, log_ctx=log_ctx)
-            for match in rule_matches
-        ]
-        alert_outcomes = await asyncio.gather(*alert_tasks, return_exceptions=False)
-
-        for outcome in alert_outcomes:
-            if isinstance(outcome, AlertCreationError):
-                alert_creation_errors.append(outcome)
-                logger.warning(
-                    "Alert creation failed for rule match",
-                    extra={
-                        **log_ctx,
-                        "rule_id": outcome.rule_id,
-                        "error": str(outcome.cause),
-                    },
-                )
-            elif isinstance(outcome, Alert):
-                alerts.append(outcome)
-
-        if not alerts:
-            logger.error(
-                "All alert creations failed; no alerts produced for event",
-                extra={
-                    **log_ctx,
-                    "failed_count": len(alert_creation_errors),
-                },
-            )
-            return DetectionPipelineResult(
-                alerts=[],
-                incident=None,
-                alert_creation_errors=alert_creation_errors,
-                correlation_errors=[],
-            )
-
-        logger.info(
-            "Alerts created",
+            "Detection pipeline evaluation complete.",
             extra={
                 **log_ctx,
-                "alert_count": len(alerts),
-                "failed_count": len(alert_creation_errors),
+                "rules_evaluated": len(rules),
+                "rules_matched": len(matches),
+            },
+        )
+        return matches
+
+    def invalidate_rule_cache(self) -> None:
+        """Force the rule cache to reload on the next ``process_event`` call.
+
+        Called by the rule-management API endpoint after a rule is created,
+        updated, or disabled so that the pipeline picks up changes without
+        waiting for the TTL to expire.
+        """
+        self._cache.invalidate()
+        logger.info("Sigma rule cache invalidated by explicit request.")
+
+    # ------------------------------------------------------------------
+    # Private helpers
+    # ------------------------------------------------------------------
+
+    async def _get_rules(self) -> list[_CachedRule]:
+        """Return compiled rules from cache, refreshing if stale.
+
+        Uses an asyncio lock to prevent concurrent database fetches when
+        multiple requests arrive simultaneously with a stale cache.
+
+        Returns:
+            The current list of compiled ``_CachedRule`` instances.
+
+        Raises:
+            SigmaEvaluationError: The database fetch or rule compilation
+                failed.
+        """
+        if not self._cache.is_stale():
+            return self._cache.rules
+
+        async with self._cache_lock:
+            # Double-check after acquiring lock — another coroutine may have
+            # refreshed the cache while we were waiting.
+            if not self._cache.is_stale():
+                return self._cache.rules
+
+            logger.info("Sigma rule cache is stale; reloading from database.")
+            fresh_rules = await self._load_rules_from_db()
+            self._cache.populate(fresh_rules)
+            logger.info(
+                "Sigma rule cache refreshed.",
+                extra={"rule_count": len(fresh_rules)},
+            )
+            return self._cache.rules
+
+    async def _load_rules_from_db(self) -> list[_CachedRule]:
+        """Fetch all enabled Sigma rules from the database and compile them.
+
+        Returns:
+            A list of ``_CachedRule`` instances with compiled match functions.
+
+        Raises:
+            SigmaEvaluationError: Database fetch or rule compilation failed.
+        """
+        try:
+            async with get_db_session() as session:
+                result = await session.execute(
+                    select(SigmaRuleORM).where(SigmaRuleORM.enabled.is_(True))
+                )
+                orm_rows = result.scalars().all()
+        except SQLAlchemyError as exc:
+            logger.error(
+                "Failed to load Sigma rules from database.",
+                extra={"error": str(exc)},
+                exc_info=True,
+            )
+            raise SigmaEvaluationError(
+                message=f"Could not load Sigma rules from database: {exc}",
+                event_id=UUID(int=0),  # No specific event at cache-load time.
+                cause=exc,
+            ) from exc
+
+        compiled: list[_CachedRule] = []
+        for row in orm_rows:
+            try:
+                compiled_rule = self._evaluator.compile(row.rule_yaml)
+            except SigmaEvaluatorError as exc:
+                # Log the malformed rule and skip it rather than halting the
+                # entire pipeline.  A single bad rule must never block
+                # evaluation of all other rules.
+                logger.error(
+                    "Failed to compile Sigma rule; skipping.",
+                    extra={
+                        "rule_id": str(row.rule_id),
+                        "rule_name": row.name,
+                        "error": str(exc),
+                    },
+                    exc_info=True,
+                )
+                continue
+
+            mitre_ids = _extract_mitre_technique_ids(row.tags or [])
+            compiled.append(
+                _CachedRule(
+                    rule_id=row.rule_id,
+                    rule_name=row.name,
+                    rule_title=row.title,
+                    rule_severity=Severity(row.severity),
+                    tags=row.tags or [],
+                    rule_version=row.version or "1.0.0",
+                    mitre_technique_ids=mitre_ids,
+                    compiled=compiled_rule,
+                    raw_yaml=row.rule_yaml,
+                )
+            )
+
+        logger.debug(
+            "Sigma rules compiled.",
+            extra={
+                "total_in_db": len(orm_rows),
+                "successfully_compiled": len(compiled),
+                "skipped_malformed": len(orm_rows) - len(compiled),
+            },
+        )
+        return compiled
+
+    async def _evaluate_rule(
+        self,
+        cached_rule: _CachedRule,
+        event: Event,
+        event_dict: dict,
+    ) -> Alert | None:
+        """Evaluate a single compiled rule against an Event.
+
+        Args:
+            cached_rule: The compiled rule to evaluate.
+            event: The original ``Event`` instance (used by
+                ``AlertService.create_alert``).
+            event_dict: ``event.model_dump(mode="json")`` — passed to the
+                compiled match function to avoid re-serialising for every rule.
+
+        Returns:
+            An ``Alert`` if the rule matched, ``None`` otherwise.
+
+        Raises:
+            SigmaEvaluationError: The evaluator raised an unexpected error
+                for this rule.  Propagates to ``process_event``.
+        """
+        try:
+            matched = self._evaluator.match(cached_rule.compiled, event_dict)
+        except SigmaEvaluatorError as exc:
+            logger.error(
+                "Sigma evaluator error on rule.",
+                extra={
+                    "rule_id": str(cached_rule.rule_id),
+                    "rule_name": cached_rule.rule_name,
+                    "event_id": str(event.event_id),
+                    "error": str(exc),
+                },
+                exc_info=True,
+            )
+            raise SigmaEvaluationError(
+                message=(
+                    f"Rule '{cached_rule.rule_name}' ({cached_rule.rule_id}) "
+                    f"failed evaluation for event {event.event_id}: {exc}"
+                ),
+                event_id=event.event_id,
+                rule_id=cached_rule.rule_id,
+                cause=exc,
+            ) from exc
+
+        if not matched:
+            return None
+
+        logger.debug(
+            "Sigma rule matched event.",
+            extra={
+                "rule_id": str(cached_rule.rule_id),
+                "rule_name": cached_rule.rule_name,
+                "event_id": str(event.event_id),
             },
         )
 
-        # ---- Step 3: Correlation (per-alert, non-fatal on individual errors)
-        # Correlation is attempted sequentially — the engine may update shared
-        # Incident state between calls (e.g. incrementing event_count), so
-        # concurrent attempts on alerts from the same event could produce
-        # inconsistent state.  Sequential execution is safe and fast enough
-        # given that the expected alert count per event is small (single digits
-        # for virtually all real-world Sigma rule configurations).
-        incident: Incident | None = None
-        correlation_errors: list[CorrelationError] = []
-
-        for alert in alerts:
-            corr_result, corr_error = await self._correlate_safe(
-                alert=alert, log_ctx=log_ctx
-            )
-            if corr_error:
-                correlation_errors.append(corr_error)
-                logger.warning(
-                    "Correlation failed for alert",
-                    extra={
-                        **log_ctx,
-                        "alert_id": str(alert.alert_id),
-                        "error": str(corr_error.cause),
-                    },
-                )
-            elif corr_result is not None:
-                # Last non-None correlation result wins; in practice for a
-                # single event's alerts they should all map to the same
-                # Incident or None.
-                incident = corr_result
-                logger.info(
-                    "Alert correlated to incident",
-                    extra={
-                        **log_ctx,
-                        "alert_id": str(alert.alert_id),
-                        "incident_id": str(incident.incident_id),
-                    },
-                )
-
-        if incident is None and not correlation_errors:
-            logger.debug(
-                "No correlation match yet; alert(s) remain standalone",
-                extra={**log_ctx, "alert_count": len(alerts)},
-            )
-
-        return DetectionPipelineResult(
-            alerts=alerts,
-            incident=incident,
-            alert_creation_errors=alert_creation_errors,
-            correlation_errors=correlation_errors,
+        rule_match = SigmaRuleMatch(
+            rule_id=cached_rule.rule_id,
+            rule_name=cached_rule.rule_name,
+            rule_title=cached_rule.rule_title,
+            rule_severity=cached_rule.rule_severity,
+            tags=cached_rule.tags,
+            matched_fields=_extract_matched_fields(cached_rule.compiled, event_dict),
+            rule_version=cached_rule.rule_version,
+            mitre_technique_ids=cached_rule.mitre_technique_ids,
         )
 
-    # ------------------------------------------------------------------
-    # Private helpers — isolate error handling per step
-    # ------------------------------------------------------------------
+        return await self._alert_service.create_alert(
+            match=rule_match,
+            event=event,
+        )
 
-    async def _create_alert_safe(
-        self,
-        event: Event,
-        match: object,  # SigmaRuleMatch — avoid hard import; injected engine owns type
-        log_ctx: dict[str, object],
-    ) -> Alert | AlertCreationError:
-        """Creates a single Alert from a SigmaRuleMatch.
 
-        Never raises; returns either an Alert on success or an AlertCreationError
-        on failure so the caller can collect partial results.
+# ---------------------------------------------------------------------------
+# Module-level helpers
+# ---------------------------------------------------------------------------
 
-        Args:
-            event: The event that triggered the match.
-            match: A SigmaRuleMatch instance from the sigma_engine.
-            log_ctx: Structured logging context dict.
 
-        Returns:
-            Alert on success, AlertCreationError on failure.
-        """
-        rule_id: str = getattr(match, "rule_id", "<unknown>")
-        try:
-            alert = await self._alert_service.create_alert(match=match, event=event)
-            logger.debug(
-                "Alert created",
-                extra={
-                    **log_ctx,
-                    "alert_id": str(alert.alert_id),
-                    "rule_id": rule_id,
-                    "severity": alert.severity,
-                },
-            )
-            return alert
-        except Exception as exc:
-            return AlertCreationError(
-                event_id=event.event_id,
-                rule_id=rule_id,
-                cause=exc,
-            )
+def _extract_mitre_technique_ids(tags: list[str]) -> list[str]:
+    """Extract ATT&CK technique IDs from Sigma rule tags.
 
-    async def _correlate_safe(
-        self,
-        alert: Alert,
-        log_ctx: dict[str, object],
-    ) -> tuple[Incident | None, CorrelationError | None]:
-        """Attempts to correlate an Alert with existing open Alerts/Incidents.
+    Sigma tags referencing ATT&CK techniques follow the convention
+    ``attack.tNNNN`` or ``attack.tNNNN.NNN`` (case-insensitive).
+    This function normalises them to the canonical ``T1234`` or
+    ``T1234.001`` form.
 
-        Never raises; returns a (result, error) tuple.  Exactly one of the two
-        will be non-None.  If correlation succeeds but produces no Incident
-        (the alert is standalone), result is None and error is also None.
+    Args:
+        tags: Raw Sigma rule tags list.
 
-        Args:
-            alert: A newly created Alert.
-            log_ctx: Structured logging context dict.
+    Returns:
+        Deduplicated list of upper-cased ATT&CK technique IDs.
+    """
+    seen: set[str] = set()
+    result: list[str] = []
+    for tag in tags:
+        lower = tag.lower().strip()
+        if lower.startswith("attack.t"):
+            # Strip the "attack." prefix and upper-case the remainder.
+            technique = tag[len("attack."):].upper()
+            if technique not in seen:
+                seen.add(technique)
+                result.append(technique)
+    return result
 
-        Returns:
-            Tuple of (Incident | None, CorrelationError | None).
-        """
-        try:
-            incident = await self._correlation_engine.correlate(alert)
-            return incident, None
-        except Exception as exc:
-            return None, CorrelationError(alert_id=alert.alert_id, cause=exc)
+
+def _extract_matched_fields(
+    compiled_rule: object,
+    event_dict: dict,
+) -> dict[str, str | int | float | bool | None]:
+    """Extract the specific field values from the event that matched the rule.
+
+    Delegates to the compiled rule's ``matched_fields`` attribute if
+    ``SigmaEvaluator`` populates it after a match; falls back to an empty
+    dict if the evaluator does not provide field-level match detail.
+
+    Args:
+        compiled_rule: The compiled rule object returned by
+            ``SigmaEvaluator.compile``.
+        event_dict: The serialised event dictionary.
+
+    Returns:
+        A mapping of Sigma field names to the matched event values.
+    """
+    if hasattr(compiled_rule, "last_matched_fields"):
+        raw: dict = compiled_rule.last_matched_fields or {}
+        return {
+            k: v
+            for k, v in raw.items()
+            if isinstance(v, (str, int, float, bool, type(None)))
+        }
+    return {}

@@ -10,7 +10,7 @@ from pathlib import Path
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from platform.autonomous_ops import connect_audit_db, initialize_audit_schema, load_audit_entries
+from soc_platform.autonomous_ops import connect_audit_db, initialize_audit_schema, load_audit_entries
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -28,7 +28,7 @@ services:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
-      - ./platform/sql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./soc_platform/sql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
 
   redis:
     image: redis:7-alpine

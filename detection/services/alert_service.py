@@ -1,91 +1,70 @@
 """
-detection/services/alert_service.py
+Alert Service for the Gadiel SOC Bhakti layer.
 
-Alert lifecycle service: creation, status transitions, and queries.
+``AlertService`` is the single authority over the ``alerts`` table.  No other
+service writes to that table directly.
 
-Alerts are the internal output of Sigma rule evaluation against an Event.
-They are created by DetectionPipeline (via this service) and consumed by
-CorrelationEngine to assemble Incidents.  Anshika's API layer never reads
-bare Alerts directly in Phase 1 — they are surfaced only as part of an
-Incident.
+Responsibilities:
+1. ``create_alert``  — persist a new ``Alert`` (status=``new``) from a Sigma
+   rule match and return the populated ``Alert`` schema object.
+2. ``update_status`` — transition an Alert's lifecycle status, enforcing the
+   legal state machine defined in ``schemas/alert.py:ALERT_STATUS_TRANSITIONS``.
+3. ``get_open_alerts_for_entity`` — return open Alerts for a
+   (entity_type, entity_value) pair within a rolling time window; used by
+   ``CorrelationEngine`` to find siblings for a new Alert.
 
-Lifecycle state machine
------------------------
-    new → acknowledged → escalated → resolved
-    new → acknowledged → resolved
-    new → escalated    → resolved
-    new → false_positive        (terminal)
-    any open state → resolved   (terminal)
+Error contract (matches ``API_SPEC.md``):
+    ``AlertNotFoundError``          — no row with the given alert_id.
+    ``InvalidStatusTransitionError``— the requested status change is illegal.
 
-Transitions NOT allowed (raise InvalidStatusTransitionError):
-    resolved     → any
-    false_positive → any
-    escalated    → acknowledged
-    acknowledged → new
-
-Design notes
-------------
-- All DB interaction uses the async SQLAlchemy session from detection/models/db.py.
-- Every public method wraps its DB operations in a try/except and raises typed
-  exceptions (AlertNotFoundError, InvalidStatusTransitionError, AlertPersistenceError)
-  — never leaks raw SQLAlchemy errors to the caller.
-- get_open_alerts_for_entity() is the query used by CorrelationEngine; it
-  filters by entity type/value and a rolling time window to keep correlation
-  scoped correctly.
+Both exceptions carry enough structured context for Anshika's API layer to
+translate them into 404 / 409 HTTP responses without inspecting internals.
 """
 
 from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import Sequence
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from schemas.alert import Alert
+from detection.models.db import get_db_session
+from detection.models.orm import AlertORM
+from schemas.alert import ALERT_STATUS_TRANSITIONS, Alert, SigmaRuleMatch
 from schemas.enums import AlertStatus, EntityType, Severity
 from schemas.event import Event
-
-# ORM model — defined in detection/models/orm.py (assumed complete).
-from detection.models.orm import AlertORM
-
-# SigmaRuleMatch is the output type of SigmaEngine.evaluate().  It is defined
-# in detection/rules/sigma_engine.py; importing it here via TYPE_CHECKING avoids
-# a potential circular dependency if sigma_engine ever imports alert_service.
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from detection.rules.sigma_engine import SigmaRuleMatch
 
 logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Typed exceptions
+# Typed exceptions (API_SPEC.md contract)
 # ---------------------------------------------------------------------------
 
+
 class AlertNotFoundError(Exception):
-    """Raised when an alert_id does not correspond to any persisted Alert.
+    """Raised when no Alert row exists for the requested alert_id.
 
     Attributes:
         alert_id: The UUID that was not found.
     """
 
     def __init__(self, alert_id: UUID) -> None:
+        super().__init__(f"Alert {alert_id} not found.")
         self.alert_id = alert_id
-        super().__init__(f"Alert not found: {alert_id}")
 
 
 class InvalidStatusTransitionError(Exception):
-    """Raised when a requested status transition violates the lifecycle FSM.
+    """Raised when the requested status transition is not permitted.
 
     Attributes:
-        alert_id: The alert on which the transition was attempted.
-        current_status: The alert's current status.
-        requested_status: The status that was rejected.
+        alert_id: UUID of the Alert.
+        current_status: The Alert's current status.
+        requested_status: The status that was requested.
+        allowed: The set of statuses the Alert may legally transition to from
+            ``current_status``.
     """
 
     def __init__(
@@ -93,233 +72,229 @@ class InvalidStatusTransitionError(Exception):
         alert_id: UUID,
         current_status: AlertStatus,
         requested_status: AlertStatus,
+        allowed: frozenset[AlertStatus],
     ) -> None:
+        super().__init__(
+            f"Alert {alert_id}: cannot transition from '{current_status}' to "
+            f"'{requested_status}'. Allowed transitions: "
+            f"{sorted(s.value for s in allowed) if allowed else '(none)'}."
+        )
         self.alert_id = alert_id
         self.current_status = current_status
         self.requested_status = requested_status
-        super().__init__(
-            f"Invalid status transition for alert {alert_id}: "
-            f"{current_status.value!r} → {requested_status.value!r}"
-        )
-
-
-class AlertPersistenceError(Exception):
-    """Raised when a database write for an Alert fails.
-
-    Attributes:
-        alert_id: The alert being written, if known.
-        cause: The underlying SQLAlchemy exception.
-    """
-
-    def __init__(self, cause: Exception, alert_id: UUID | None = None) -> None:
-        self.alert_id = alert_id
-        self.cause = cause
-        suffix = f" (alert_id={alert_id})" if alert_id else ""
-        super().__init__(f"Alert persistence failed{suffix}: {cause}")
+        self.allowed = allowed
 
 
 # ---------------------------------------------------------------------------
-# Lifecycle transition table
+# Severity comparison helper
 # ---------------------------------------------------------------------------
 
-# Maps current status → set of statuses that are valid next states.
-# If a status is absent from this dict, no transition out of it is allowed
-# (i.e. it is a terminal state).
-_VALID_TRANSITIONS: dict[AlertStatus, frozenset[AlertStatus]] = {
-    AlertStatus.NEW: frozenset({
-        AlertStatus.ACKNOWLEDGED,
-        AlertStatus.ESCALATED,
-        AlertStatus.RESOLVED,
-        AlertStatus.FALSE_POSITIVE,
-    }),
-    AlertStatus.ACKNOWLEDGED: frozenset({
-        AlertStatus.ESCALATED,
-        AlertStatus.RESOLVED,
-        AlertStatus.FALSE_POSITIVE,
-    }),
-    AlertStatus.ESCALATED: frozenset({
-        AlertStatus.RESOLVED,
-        AlertStatus.FALSE_POSITIVE,
-    }),
-    # RESOLVED and FALSE_POSITIVE are terminal — intentionally absent.
+_SEVERITY_RANK: dict[Severity, int] = {
+    Severity.INFORMATIONAL: 0,
+    Severity.LOW: 1,
+    Severity.MEDIUM: 2,
+    Severity.HIGH: 3,
+    Severity.CRITICAL: 4,
 }
 
 
-def _is_valid_transition(current: AlertStatus, requested: AlertStatus) -> bool:
-    """Returns True if transitioning from current to requested is permitted."""
-    return requested in _VALID_TRANSITIONS.get(current, frozenset())
-
-
-# ---------------------------------------------------------------------------
-# ORM ↔ schema conversions
-# ---------------------------------------------------------------------------
-
-def _orm_to_schema(row: AlertORM) -> Alert:
-    """Maps an AlertORM row to a schemas.alert.Alert pydantic model.
+def _higher_severity(a: Severity, b: Severity) -> Severity:
+    """Return the higher of two Severity values.
 
     Args:
-        row: An AlertORM instance loaded from the database.
+        a: First severity.
+        b: Second severity.
 
     Returns:
-        Alert: The corresponding pydantic schema object.
+        Whichever of ``a`` or ``b`` has the higher rank.
     """
-    return Alert(
-        alert_id=row.alert_id,
-        rule_id=row.rule_id,
-        event_id=row.event_id,
-        title=row.title,
-        severity=Severity(row.severity),
-        status=AlertStatus(row.status),
-        mitre_technique=row.mitre_technique,
-        risk_score=row.risk_score,
-        incident_id=row.incident_id,
-        created_at=row.created_at,
-        updated_at=row.updated_at,
-    )
+    return a if _SEVERITY_RANK[a] >= _SEVERITY_RANK[b] else b
 
 
 # ---------------------------------------------------------------------------
 # Service
 # ---------------------------------------------------------------------------
 
+
 class AlertService:
-    """Manages Alert persistence and lifecycle transitions.
+    """Creates, updates, and queries Alerts.
 
-    All methods require an injected AsyncSession; this keeps the service
-    testable (pass a mock or test session) without a real database.
-
-    Args:
-        session: An open SQLAlchemy AsyncSession bound to the Gadiel Postgres
-            database (from detection/models/db.py).
-
-    Example::
-
-        async with get_session() as session:
-            svc = AlertService(session=session)
-            alert = await svc.create_alert(match=rule_match, event=event)
-            alert = await svc.update_status(alert.alert_id, AlertStatus.ACKNOWLEDGED)
+    Instantiated once per application lifetime (singleton in the DI
+    container).  All database interactions use the shared session factory
+    from ``detection.models.db``.
     """
 
-    def __init__(self, session: AsyncSession) -> None:
-        self._session = session
+    async def create_alert(
+        self,
+        match: SigmaRuleMatch,
+        event: Event,
+    ) -> Alert:
+        """Create and persist a new Alert from a Sigma rule match.
 
-    # ------------------------------------------------------------------
-    # API_SPEC.md contract methods
-    # ------------------------------------------------------------------
-
-    async def create_alert(self, match: SigmaRuleMatch, event: Event) -> Alert:
-        """Creates and persists a new Alert (status='new') from a Sigma rule match.
+        The effective severity is the higher of the Event's severity and the
+        rule's declared severity.  Correlation pivot fields are populated from
+        ``event.correlation_hints`` when present.
 
         Args:
-            match: A SigmaRuleMatch produced by SigmaEngine.evaluate().  Must
-                carry rule_id, rule_name, severity, and optionally mitre_technique
-                and risk_score attributes.
-            event: The Canonical Event that triggered the match.
+            match: The ``SigmaRuleMatch`` produced by ``DetectionPipeline``.
+            event: The ``Event`` that triggered the match.
 
         Returns:
-            Alert: The newly created and persisted Alert pydantic object.
+            The persisted ``Alert`` schema object with ``status=new``.
 
         Raises:
-            AlertPersistenceError: The database write failed.
+            ``SQLAlchemyError`` (wrapped as ``DatabaseConnectionError`` by
+            ``get_db_session``) if the database write fails.
         """
-        alert_id = uuid4()
         now = datetime.now(tz=timezone.utc)
+        alert_id = uuid4()
+        effective_severity = _higher_severity(event.severity, match.rule_severity)
 
-        # Derive risk_score: prefer the rule's pre-computed score if present,
-        # otherwise fall back to the event's own risk_score.  A score of 0 is
-        # a valid value, not a sentinel.
-        risk_score: int = getattr(match, "risk_score", None)
-        if risk_score is None:
-            risk_score = event.risk_score if event.risk_score is not None else 0
+        # Extract correlation pivot from hints when available.
+        entity_type: EntityType | None = None
+        entity_value: str | None = None
+        source_ips: list[str] = []
+        file_hashes: list[str] = []
+        domains: list[str] = []
 
-        row = AlertORM(
+        if event.correlation_hints is not None:
+            hints = event.correlation_hints
+            entity_type = hints.entity_type
+            entity_value = hints.entity_value
+            source_ips = list(hints.source_ips)
+            file_hashes = list(hints.file_hashes)
+            domains = list(hints.domains)
+
+        alert = Alert(
             alert_id=alert_id,
-            rule_id=getattr(match, "rule_id", None),
             event_id=event.event_id,
-            title=getattr(match, "rule_name", f"Alert from rule {getattr(match, 'rule_id', 'unknown')}"),
-            severity=getattr(match, "severity", event.severity).value
-            if hasattr(getattr(match, "severity", None), "value")
-            else str(getattr(match, "severity", event.severity)),
-            status=AlertStatus.NEW.value,
-            mitre_technique=getattr(match, "mitre_technique", None),
-            risk_score=risk_score,
-            incident_id=None,  # unassigned until correlation
+            rule_match=match,
+            severity=effective_severity,
+            status=AlertStatus.NEW,
+            entity_type=entity_type,
+            entity_value=entity_value,
+            source_ips=source_ips,
+            file_hashes=file_hashes,
+            domains=domains,
+            incident_id=None,
             created_at=now,
             updated_at=now,
         )
 
-        log_ctx: dict[str, object] = {
-            "alert_id": str(alert_id),
-            "event_id": str(event.event_id),
-            "rule_id": str(row.rule_id),
-        }
-
         try:
-            self._session.add(row)
-            await self._session.flush()  # assigns DB-generated defaults; commit owned by caller
-            logger.info("Alert created", extra={**log_ctx, "severity": row.severity})
+            async with get_db_session() as session:
+                orm_row = AlertORM.from_schema(alert)
+                session.add(orm_row)
+
+            logger.info(
+                "Alert created.",
+                extra={
+                    "alert_id": str(alert_id),
+                    "event_id": str(event.event_id),
+                    "rule_id": str(match.rule_id),
+                    "severity": effective_severity.value,
+                    "entity_type": entity_type.value if entity_type else None,
+                    "entity_value": entity_value,
+                },
+            )
         except SQLAlchemyError as exc:
             logger.error(
-                "Failed to persist alert",
-                extra={**log_ctx, "error": str(exc)},
+                "Failed to persist Alert.",
+                extra={
+                    "alert_id": str(alert_id),
+                    "event_id": str(event.event_id),
+                    "error": str(exc),
+                },
                 exc_info=True,
             )
-            raise AlertPersistenceError(cause=exc, alert_id=alert_id) from exc
+            raise
 
-        return _orm_to_schema(row)
+        return alert
 
-    async def update_status(self, alert_id: UUID, status: AlertStatus) -> Alert:
-        """Transitions an Alert's lifecycle status.
+    async def update_status(
+        self,
+        alert_id: UUID,
+        status: AlertStatus,
+        acknowledged_by: str | None = None,
+        notes: str | None = None,
+    ) -> Alert:
+        """Transition an Alert's lifecycle status.
+
+        Enforces the state machine defined in
+        ``schemas.alert.ALERT_STATUS_TRANSITIONS``.
 
         Args:
-            alert_id: The UUID of the Alert to update.
-            status: The requested new AlertStatus.
+            alert_id: UUID of the Alert to update.
+            status: The desired target status.
+            acknowledged_by: Username of the acknowledging analyst; required
+                when transitioning to ``acknowledged``, ignored otherwise.
+            notes: Optional analyst note to attach to the Alert.
 
         Returns:
-            Alert: The updated Alert pydantic object reflecting the new status.
+            The updated ``Alert`` schema object.
 
         Raises:
-            AlertNotFoundError: No Alert exists with the given alert_id.
-            InvalidStatusTransitionError: The requested transition is not
-                permitted by the lifecycle FSM (e.g. resolved → new).
-            AlertPersistenceError: The database update failed.
+            AlertNotFoundError: No row exists for ``alert_id``.
+            InvalidStatusTransitionError: The transition is not permitted.
         """
-        log_ctx: dict[str, object] = {
+        log_ctx: dict = {
             "alert_id": str(alert_id),
             "requested_status": status.value,
         }
 
-        row = await self._get_row_or_raise(alert_id)
+        async with get_db_session() as session:
+            result = await session.execute(
+                select(AlertORM).where(AlertORM.alert_id == alert_id)
+            )
+            orm_row: AlertORM | None = result.scalar_one_or_none()
 
-        current = AlertStatus(row.status)
-        if not _is_valid_transition(current, status):
-            logger.warning(
-                "Invalid status transition attempted",
-                extra={**log_ctx, "current_status": current.value},
-            )
-            raise InvalidStatusTransitionError(
-                alert_id=alert_id,
-                current_status=current,
-                requested_status=status,
-            )
+            if orm_row is None:
+                logger.warning("Alert not found for status update.", extra=log_ctx)
+                raise AlertNotFoundError(alert_id=alert_id)
 
-        try:
-            row.status = status.value
-            row.updated_at = datetime.now(tz=timezone.utc)
-            await self._session.flush()
-            logger.info(
-                "Alert status updated",
-                extra={**log_ctx, "previous_status": current.value},
-            )
-        except SQLAlchemyError as exc:
-            logger.error(
-                "Failed to update alert status",
-                extra={**log_ctx, "error": str(exc)},
-                exc_info=True,
-            )
-            raise AlertPersistenceError(cause=exc, alert_id=alert_id) from exc
+            current_status = AlertStatus(orm_row.status)
+            allowed = ALERT_STATUS_TRANSITIONS[current_status]
 
-        return _orm_to_schema(row)
+            if status not in allowed:
+                logger.warning(
+                    "Invalid status transition requested.",
+                    extra={
+                        **log_ctx,
+                        "current_status": current_status.value,
+                        "allowed": [s.value for s in sorted(allowed, key=lambda s: s.value)],
+                    },
+                )
+                raise InvalidStatusTransitionError(
+                    alert_id=alert_id,
+                    current_status=current_status,
+                    requested_status=status,
+                    allowed=allowed,
+                )
+
+            now = datetime.now(tz=timezone.utc)
+            orm_row.status = status.value
+            orm_row.updated_at = now
+
+            if acknowledged_by is not None:
+                orm_row.acknowledged_by = acknowledged_by
+            if notes is not None:
+                orm_row.notes = notes
+
+            # Flush within session so we can read back the updated row
+            # before commit (get_db_session commits on context-manager exit).
+            await session.flush()
+            updated_alert = orm_row.to_schema()
+
+        logger.info(
+            "Alert status updated.",
+            extra={
+                **log_ctx,
+                "previous_status": current_status.value,
+                "new_status": status.value,
+                "acknowledged_by": acknowledged_by,
+            },
+        )
+        return updated_alert
 
     async def get_open_alerts_for_entity(
         self,
@@ -327,156 +302,118 @@ class AlertService:
         entity_value: str,
         window_minutes: int,
     ) -> list[Alert]:
-        """Returns open Alerts for a given entity within a rolling time window.
+        """Return open Alerts for an entity within a rolling time window.
 
-        "Open" means status is NEW, ACKNOWLEDGED, or ESCALATED — not RESOLVED
-        or FALSE_POSITIVE.  Used by CorrelationEngine to find peer alerts when
-        deciding whether to create or extend an Incident.
+        Called by ``CorrelationEngine`` to find sibling Alerts that share the
+        same (entity_type, entity_value) pair and therefore may be correlated
+        into the same Incident.
+
+        ``open`` is defined as status in (``new``, ``acknowledged``,
+        ``escalated``) — i.e. not yet ``resolved``.
 
         Args:
-            entity_type: The type of entity to filter on (USER, HOST, SOURCE_IP).
-            entity_value: The concrete entity value (username, hostname, IP string).
-            window_minutes: How far back from now (in minutes) to look.  Alerts
-                older than this window are not returned even if still open.
+            entity_type: The category of the observable to search for.
+            entity_value: The canonical value for ``entity_type``.
+            window_minutes: How many minutes back to search.
 
         Returns:
-            list[Alert]: Matching open Alerts, ordered by created_at ascending.
-                May be empty.
-
-        Raises:
-            AlertPersistenceError: The database query failed.
+            List of ``Alert`` schema objects, ordered by ``created_at``
+            ascending (oldest first).
         """
-        from datetime import timedelta
+        if window_minutes < 1:
+            raise ValueError(
+                f"window_minutes must be >= 1; got {window_minutes}."
+            )
 
-        open_statuses = {
+        cutoff = datetime.now(tz=timezone.utc).replace(
+            second=0, microsecond=0
+        )
+        from datetime import timedelta
+        cutoff = cutoff - timedelta(minutes=window_minutes)
+
+        open_statuses = [
             AlertStatus.NEW.value,
             AlertStatus.ACKNOWLEDGED.value,
             AlertStatus.ESCALATED.value,
-        }
-        cutoff = datetime.now(tz=timezone.utc) - timedelta(minutes=window_minutes)
+        ]
 
-        # Build entity-specific filter.  The events table stores user, hostname,
-        # and source_ip; alerts reference events via event_id.  Rather than
-        # joining across tables in this service, the alert ORM row stores
-        # denormalised entity fields that the pipeline populates at creation time.
-        # (AlertORM is assumed to carry entity_type + entity_value columns set
-        # during create_alert based on the triggering event.)
-        log_ctx: dict[str, object] = {
+        log_ctx: dict = {
             "entity_type": entity_type.value,
             "entity_value": entity_value,
             "window_minutes": window_minutes,
+            "cutoff": cutoff.isoformat(),
         }
 
         try:
-            stmt = (
-                select(AlertORM)
-                .where(
-                    AlertORM.status.in_(open_statuses),
-                    AlertORM.entity_type == entity_type.value,
-                    AlertORM.entity_value == entity_value,
-                    AlertORM.created_at >= cutoff,
+            async with get_db_session() as session:
+                result = await session.execute(
+                    select(AlertORM)
+                    .where(
+                        and_(
+                            AlertORM.entity_type == entity_type.value,
+                            AlertORM.entity_value == entity_value,
+                            AlertORM.status.in_(open_statuses),
+                            AlertORM.created_at >= cutoff,
+                        )
+                    )
+                    .order_by(AlertORM.created_at.asc())
                 )
-                .order_by(AlertORM.created_at.asc())
-            )
-            result = await self._session.execute(stmt)
-            rows: Sequence[AlertORM] = result.scalars().all()
+                orm_rows = result.scalars().all()
         except SQLAlchemyError as exc:
             logger.error(
-                "Failed to query open alerts for entity",
+                "Database error fetching open alerts for entity.",
                 extra={**log_ctx, "error": str(exc)},
                 exc_info=True,
             )
-            raise AlertPersistenceError(cause=exc) from exc
+            raise
 
-        alerts = [_orm_to_schema(row) for row in rows]
+        alerts = [row.to_schema() for row in orm_rows]
+
         logger.debug(
-            "Open alerts fetched for entity",
-            extra={**log_ctx, "count": len(alerts)},
+            "Fetched open alerts for entity.",
+            extra={**log_ctx, "alert_count": len(alerts)},
         )
         return alerts
 
-    # ------------------------------------------------------------------
-    # Additional helpers used internally by other services
-    # ------------------------------------------------------------------
+    async def assign_to_incident(
+        self,
+        alert_id: UUID,
+        incident_id: UUID,
+    ) -> Alert:
+        """Set the ``incident_id`` foreign key on an Alert.
 
-    async def assign_incident(self, alert_id: UUID, incident_id: UUID) -> Alert:
-        """Associates an Alert with a correlated Incident.
-
-        Called by CorrelationEngine / IncidentBuilder once an Incident has been
-        created or updated to include this alert.
+        Called by ``CorrelationEngine`` after it creates or updates an
+        Incident to record which Incident this Alert belongs to.
 
         Args:
-            alert_id: The alert to update.
-            incident_id: The Incident to associate.
+            alert_id: UUID of the Alert to update.
+            incident_id: UUID of the parent Incident.
 
         Returns:
-            Alert: Updated Alert with incident_id set.
+            The updated ``Alert`` schema object.
 
         Raises:
-            AlertNotFoundError: No Alert with the given alert_id.
-            AlertPersistenceError: Database update failed.
+            AlertNotFoundError: No row exists for ``alert_id``.
         """
-        row = await self._get_row_or_raise(alert_id)
-
-        log_ctx: dict[str, object] = {
+        log_ctx: dict = {
             "alert_id": str(alert_id),
             "incident_id": str(incident_id),
         }
 
-        try:
-            row.incident_id = incident_id
-            row.updated_at = datetime.now(tz=timezone.utc)
-            await self._session.flush()
-            logger.info("Alert assigned to incident", extra=log_ctx)
-        except SQLAlchemyError as exc:
-            logger.error(
-                "Failed to assign incident to alert",
-                extra={**log_ctx, "error": str(exc)},
-                exc_info=True,
+        async with get_db_session() as session:
+            result = await session.execute(
+                select(AlertORM).where(AlertORM.alert_id == alert_id)
             )
-            raise AlertPersistenceError(cause=exc, alert_id=alert_id) from exc
+            orm_row: AlertORM | None = result.scalar_one_or_none()
 
-        return _orm_to_schema(row)
+            if orm_row is None:
+                logger.warning("Alert not found for incident assignment.", extra=log_ctx)
+                raise AlertNotFoundError(alert_id=alert_id)
 
-    async def get_by_id(self, alert_id: UUID) -> Alert:
-        """Fetches a single Alert by its UUID.
+            orm_row.incident_id = incident_id
+            orm_row.updated_at = datetime.now(tz=timezone.utc)
+            await session.flush()
+            updated_alert = orm_row.to_schema()
 
-        Args:
-            alert_id: The UUID of the Alert.
-
-        Returns:
-            Alert: The matching Alert pydantic object.
-
-        Raises:
-            AlertNotFoundError: No Alert with the given alert_id.
-            AlertPersistenceError: Database query failed.
-        """
-        row = await self._get_row_or_raise(alert_id)
-        return _orm_to_schema(row)
-
-    # ------------------------------------------------------------------
-    # Private helpers
-    # ------------------------------------------------------------------
-
-    async def _get_row_or_raise(self, alert_id: UUID) -> AlertORM:
-        """Loads an AlertORM by primary key, raising AlertNotFoundError if absent.
-
-        Args:
-            alert_id: The primary key to look up.
-
-        Returns:
-            AlertORM: The loaded ORM row.
-
-        Raises:
-            AlertNotFoundError: Row does not exist.
-            AlertPersistenceError: SQLAlchemy error during the query.
-        """
-        try:
-            row: AlertORM | None = await self._session.get(AlertORM, alert_id)
-        except SQLAlchemyError as exc:
-            raise AlertPersistenceError(cause=exc, alert_id=alert_id) from exc
-
-        if row is None:
-            raise AlertNotFoundError(alert_id=alert_id)
-
-        return row
+        logger.info("Alert assigned to incident.", extra=log_ctx)
+        return updated_alert

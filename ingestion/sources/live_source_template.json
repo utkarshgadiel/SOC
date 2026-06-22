@@ -1,0 +1,20 @@
+{
+  "source_type": "live_placeholder",
+  "name": "replace_when_live_data_arrives",
+  "transport": "unknown",
+  "notes": [
+    "Fill this when the real source is known.",
+    "Examples: syslog, Kafka topic, REST API, firewall export, cloud logs."
+  ],
+  "connection": {
+    "host": "",
+    "port": 0,
+    "topic": "",
+    "path": "",
+    "auth_env_var": ""
+  },
+  "field_mapping_notes": [
+    "Map the real source fields into the normalized event schema.",
+    "Keep downstream consumers on the normalized contract, not raw source fields."
+  ]
+}

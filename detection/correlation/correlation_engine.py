@@ -1,131 +1,99 @@
 """
-detection/correlation/correlation_engine.py
+Correlation Engine for the Gadiel SOC Bhakti layer.
 
-Correlation engine: attempts to group a new Alert with existing open Alerts
-and Incidents that share a common entity (user, host, or source IP) within a
-rolling time window.
+``CorrelationEngine`` groups Alerts that share the same
+(entity_type, entity_value) pair within a configurable rolling time window.
+When the group reaches the configured threshold an ``Incident`` is created
+(or the Alert is appended to an existing open Incident for that entity).
 
-Responsibilities
-----------------
-1. For each new Alert, extract every correlation entity from the alert
-   (derived from the triggering Event via the Alert's entity fields).
-2. Query AlertService for all open Alerts sharing any of those entities within
-   the configured time window.
-3. Delegate the correlation decision to the active CorrelationStrategy.
-4. If the strategy signals a new Incident should be created, call
-   IncidentBuilder and persist it.
-5. If the strategy signals an existing Incident should be extended, update
-   that Incident with the new Alert.
-6. Return the created/updated Incident, or None if the alert remains
-   standalone.
+Environment variables:
+    GADIEL_CORRELATION_WINDOW_MINUTES   Rolling window (default: 60).
+    GADIEL_CORRELATION_THRESHOLD        Min Alerts to create an Incident
+                                        (default: 2).
 
-Design notes
-------------
-- Strategy is a pluggable Protocol (see strategies.py).  The engine's
-  orchestration logic never changes when a new strategy is added; only the
-  injected strategy changes.
-- The engine does NOT own a DB session directly; it receives AlertService and
-  IncidentBuilder as injected collaborators, each of which owns their own
-  session interactions.  This keeps transaction control at the
-  EventIntakeService level.
-- CorrelationStrategyError wraps any exception raised by the strategy so
-  callers receive a typed, structured error regardless of which strategy
-  implementation is active.
-- All three EntityType values the sequence diagram mentions (USER, HOST,
-  SOURCE_IP) are extracted and tried; the first entity that produces open
-  peer alerts is used as the correlation pivot.  This matches the
-  ARCHITECTURE.md description: "same-entity (user, host, or source IP) within
-  a rolling time window."
+Error contract (matches API_SPEC.md):
+    ``CorrelationStrategyError`` — unexpected failure during correlation logic.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
-from uuid import UUID
+import os
+from datetime import datetime, timezone
+from uuid import uuid4
 
+from detection.services.alert_service import AlertService
+from detection.repositories.incident_repository import IncidentRepository
 from schemas.alert import Alert
-from schemas.enums import AlertStatus, EntityType, IncidentStatus
+from schemas.enums import EntityType, IncidentStatus, IncidentType, Severity
 from schemas.incident import Incident
-
-if TYPE_CHECKING:
-    from detection.correlation.incident_builder import IncidentBuilder
-    from detection.correlation.strategies import CorrelationStrategy
-    from detection.services.alert_service import AlertService
 
 logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Typed exceptions
+# Typed exception
 # ---------------------------------------------------------------------------
 
 
 class CorrelationStrategyError(Exception):
-    """Raised when the active correlation strategy raises an unhandled error.
+    """Raised when correlation logic encounters an unexpected failure.
 
     Attributes:
-        alert_id: The alert being correlated when the error occurred.
-        strategy_name: The ``__class__.__name__`` of the strategy that failed.
+        alert_id: UUID of the Alert being correlated when the error occurred.
         cause: The underlying exception.
     """
 
-    def __init__(
-        self,
-        alert_id: UUID,
-        strategy_name: str,
-        cause: Exception,
-    ) -> None:
-        self.alert_id = alert_id
-        self.strategy_name = strategy_name
-        self.cause = cause
-        super().__init__(
-            f"Correlation strategy '{strategy_name}' failed for alert "
-            f"{alert_id}: {cause}"
-        )
-
-
-class IncidentPersistenceError(Exception):
-    """Raised when creating or updating an Incident in the database fails.
-
-    Attributes:
-        alert_id: The alert that triggered the incident write.
-        cause: The underlying exception.
-    """
-
-    def __init__(self, alert_id: UUID, cause: Exception) -> None:
+    def __init__(self, message: str, alert_id, cause: Exception) -> None:
+        super().__init__(message)
         self.alert_id = alert_id
         self.cause = cause
-        super().__init__(
-            f"Incident persistence failed while correlating alert {alert_id}: {cause}"
-        )
 
 
 # ---------------------------------------------------------------------------
-# Correlation result container (internal — not part of the public API)
+# Configuration helpers
 # ---------------------------------------------------------------------------
 
 
-class _CorrelationDecision:
-    """Internal result returned by a CorrelationStrategy.
+def _window_minutes() -> int:
+    raw = os.environ.get("GADIEL_CORRELATION_WINDOW_MINUTES", "60").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        logger.warning(
+            "GADIEL_CORRELATION_WINDOW_MINUTES invalid; defaulting to 60.",
+            extra={"raw": raw},
+        )
+        return 60
 
-    Attributes:
-        action: One of ``"new_incident"``, ``"extend_incident"``, ``"standalone"``.
-        peer_alerts: The open peer alerts the strategy evaluated.
-        existing_incident_id: Set when action is ``"extend_incident"``.
-    """
 
-    __slots__ = ("action", "peer_alerts", "existing_incident_id")
+def _threshold() -> int:
+    raw = os.environ.get("GADIEL_CORRELATION_THRESHOLD", "2").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        logger.warning(
+            "GADIEL_CORRELATION_THRESHOLD invalid; defaulting to 2.",
+            extra={"raw": raw},
+        )
+        return 2
 
-    def __init__(
-        self,
-        action: str,
-        peer_alerts: list[Alert],
-        existing_incident_id: UUID | None = None,
-    ) -> None:
-        self.action = action
-        self.peer_alerts = peer_alerts
-        self.existing_incident_id = existing_incident_id
+
+# ---------------------------------------------------------------------------
+# Severity helpers
+# ---------------------------------------------------------------------------
+
+_SEVERITY_RANK = {
+    Severity.INFORMATIONAL: 0,
+    Severity.LOW: 1,
+    Severity.MEDIUM: 2,
+    Severity.HIGH: 3,
+    Severity.CRITICAL: 4,
+}
+
+
+def _max_severity(severities: list[Severity]) -> Severity:
+    return max(severities, key=lambda s: _SEVERITY_RANK[s])
 
 
 # ---------------------------------------------------------------------------
@@ -134,351 +102,227 @@ class _CorrelationDecision:
 
 
 class CorrelationEngine:
-    """Groups a new Alert with open peer Alerts/Incidents via a pluggable strategy.
-
-    The engine is the orchestrator; the correlation logic (what counts as a
-    match, what the threshold is) lives in the injected ``strategy``.
+    """Groups Alerts by entity pivot to create or update Incidents.
 
     Args:
-        alert_service: Used to query open peer alerts for an entity and to
-            assign the correlated Incident ID back onto each alert.
-        incident_builder: Constructs and persists new Incident objects from a
-            set of correlated alerts.
-        strategy: The active ``CorrelationStrategy`` implementation.
-        window_minutes: Rolling time window (in minutes) passed to
-            ``AlertService.get_open_alerts_for_entity``.  Defaults to 60.
-
-    Example::
-
-        engine = CorrelationEngine(
-            alert_service=alert_service,
-            incident_builder=incident_builder,
-            strategy=EntityWindowStrategy(threshold=3),
-            window_minutes=60,
-        )
-        incident = await engine.correlate(new_alert)
+        alert_service: For fetching sibling Alerts and updating their
+            ``incident_id``.
+        incident_repository: For creating and updating Incidents.
     """
 
     def __init__(
         self,
         alert_service: AlertService,
-        incident_builder: IncidentBuilder,
-        strategy: CorrelationStrategy,
-        window_minutes: int = 60,
+        incident_repository: IncidentRepository,
     ) -> None:
         self._alert_service = alert_service
-        self._incident_builder = incident_builder
-        self._strategy = strategy
-        self._window_minutes = window_minutes
-
-    # ------------------------------------------------------------------
-    # API_SPEC.md contract method
-    # ------------------------------------------------------------------
+        self._incident_repo = incident_repository
+        self._window_minutes: int = _window_minutes()
+        self._threshold: int = _threshold()
 
     async def correlate(self, alert: Alert) -> Incident | None:
-        """Attempts to correlate a new Alert with existing open Alerts/Incidents.
-
-        Creates a new Incident if a correlation group reaches the configured
-        threshold, or updates an existing Incident if the Alert extends one.
+        """Attempt to correlate a new Alert with existing open Alerts/Incidents.
 
         Args:
-            alert: A newly created Alert (status must be NEW).
+            alert: A newly created Alert.
 
         Returns:
-            Incident if one was created or updated; None if the Alert remains
-                standalone (not yet correlated with anything).
+            ``Incident`` if one was created or updated; ``None`` if the Alert
+            remains standalone.
 
         Raises:
-            CorrelationStrategyError: The strategy raised an unhandled error.
-            IncidentPersistenceError: Creating or updating the Incident failed.
+            CorrelationStrategyError: Unexpected failure in correlation logic.
         """
-        log_ctx: dict[str, object] = {"alert_id": str(alert.alert_id)}
+        log_ctx = {
+            "alert_id": str(alert.alert_id),
+            "entity_type": alert.entity_type.value if alert.entity_type else None,
+            "entity_value": alert.entity_value,
+        }
 
-        # ---- Step 1: collect peer alerts across all entity pivots -----------
-        peer_alerts = await self._collect_peer_alerts(alert, log_ctx)
-
-        if not peer_alerts:
+        if alert.entity_type is None or alert.entity_value is None:
             logger.debug(
-                "No open peer alerts found; alert is standalone",
+                "Alert has no entity pivot; cannot correlate.",
                 extra=log_ctx,
             )
             return None
 
-        logger.debug(
-            "Peer alerts found for correlation",
-            extra={**log_ctx, "peer_count": len(peer_alerts)},
-        )
-
-        # ---- Step 2: ask the strategy what to do ----------------------------
         try:
-            decision = self._strategy.decide(
-                new_alert=alert,
-                peer_alerts=peer_alerts,
-            )
-        except Exception as exc:
-            strategy_name = self._strategy.__class__.__name__
+            return await self._correlate_inner(alert, log_ctx)
+        except (CorrelationStrategyError, Exception) as exc:
+            if isinstance(exc, CorrelationStrategyError):
+                raise
             logger.error(
-                "Correlation strategy raised an error",
-                extra={**log_ctx, "strategy": strategy_name, "error": str(exc)},
+                "Unexpected error during correlation.",
+                extra={**log_ctx, "error": str(exc)},
                 exc_info=True,
             )
             raise CorrelationStrategyError(
+                message=f"Correlation failed for alert {alert.alert_id}: {exc}",
                 alert_id=alert.alert_id,
-                strategy_name=strategy_name,
                 cause=exc,
             ) from exc
 
-        # ---- Step 3: act on decision ----------------------------------------
-        if decision.action == "standalone":
+    async def _correlate_inner(
+        self, alert: Alert, log_ctx: dict
+    ) -> Incident | None:
+        """Inner correlation logic — called within error wrapper."""
+        # Fetch sibling open Alerts for the same entity in the time window.
+        siblings = await self._alert_service.get_open_alerts_for_entity(
+            entity_type=alert.entity_type,
+            entity_value=alert.entity_value,
+            window_minutes=self._window_minutes,
+        )
+
+        # Include the current alert in the candidate group.
+        all_alerts = [a for a in siblings if a.alert_id != alert.alert_id]
+        all_alerts.append(alert)
+
+        logger.debug(
+            "Correlation candidate group assembled.",
+            extra={**log_ctx, "group_size": len(all_alerts)},
+        )
+
+        if len(all_alerts) < self._threshold:
             logger.debug(
-                "Strategy decided: alert remains standalone",
-                extra={**log_ctx, "strategy": self._strategy.__class__.__name__},
+                "Below correlation threshold; Alert remains standalone.",
+                extra={**log_ctx, "threshold": self._threshold},
             )
             return None
 
-        if decision.action == "new_incident":
-            return await self._create_incident(
-                new_alert=alert,
-                peer_alerts=decision.peer_alerts,
-                log_ctx=log_ctx,
-            )
+        # Check whether an existing open Incident already owns any sibling.
+        existing_incident: Incident | None = None
+        for sibling in siblings:
+            if sibling.incident_id is not None:
+                existing_incident = await self._incident_repo.get_by_id(
+                    sibling.incident_id
+                )
+                if existing_incident is not None and existing_incident.status not in (
+                    IncidentStatus.RESOLVED,
+                    IncidentStatus.FALSE_POSITIVE,
+                ):
+                    break
+                existing_incident = None
 
-        if decision.action == "extend_incident":
-            return await self._extend_incident(
-                new_alert=alert,
-                existing_incident_id=decision.existing_incident_id,
-                log_ctx=log_ctx,
+        if existing_incident is not None:
+            incident = await self._append_to_incident(
+                existing_incident, alert, log_ctx
             )
+        else:
+            incident = await self._create_incident(all_alerts, alert, log_ctx)
 
-        # Should never reach here if strategies are implemented correctly.
-        logger.error(
-            "Unrecognised correlation decision action",
-            extra={**log_ctx, "action": decision.action},
+        # Assign the new alert to the incident.
+        await self._alert_service.assign_to_incident(
+            alert_id=alert.alert_id,
+            incident_id=incident.incident_id,
         )
-        return None
 
-    # ------------------------------------------------------------------
-    # Private helpers
-    # ------------------------------------------------------------------
-
-    async def _collect_peer_alerts(
-        self,
-        alert: Alert,
-        log_ctx: dict[str, object],
-    ) -> list[Alert]:
-        """Queries open peer alerts for every entity pivot on the alert.
-
-        The query is run for USER, HOST, and SOURCE_IP entity types — whichever
-        are populated on the alert.  Results are deduplicated by alert_id
-        (a peer alert may share multiple entities with the new alert).
-
-        Args:
-            alert: The newly created Alert.
-            log_ctx: Structured log context dict.
-
-        Returns:
-            Deduplicated list of open peer Alerts (excluding the new alert itself).
-        """
-        # Extract entity (type, value) pairs from the alert's denormalised fields.
-        # AlertORM / schemas.alert.Alert carries entity_type + entity_value set
-        # during AlertService.create_alert() from the triggering Event.
-        entities: list[tuple[EntityType, str]] = []
-
-        if alert.entity_type is not None and alert.entity_value is not None:
-            # Primary entity: the one recorded on the alert by AlertService.
-            try:
-                etype = EntityType(alert.entity_type)
-                entities.append((etype, alert.entity_value))
-            except ValueError:
-                logger.warning(
-                    "Unknown entity_type on alert; skipping pivot",
-                    extra={**log_ctx, "entity_type": alert.entity_type},
-                )
-
-        if not entities:
-            # No usable entity pivot — cannot correlate.
-            logger.debug("Alert has no entity fields; skipping correlation", extra=log_ctx)
-            return []
-
-        seen_ids: set[UUID] = {alert.alert_id}  # exclude self
-        peers: list[Alert] = []
-
-        for entity_type, entity_value in entities:
-            try:
-                results = await self._alert_service.get_open_alerts_for_entity(
-                    entity_type=entity_type,
-                    entity_value=entity_value,
-                    window_minutes=self._window_minutes,
-                )
-            except Exception as exc:
-                # A query failure for one pivot is logged but doesn't abort
-                # the others — partial peer discovery is better than none.
-                logger.warning(
-                    "Peer alert query failed for entity pivot",
-                    extra={
-                        **log_ctx,
-                        "entity_type": entity_type.value,
-                        "entity_value": entity_value,
-                        "error": str(exc),
-                    },
-                    exc_info=True,
-                )
-                continue
-
-            for peer in results:
-                if peer.alert_id not in seen_ids:
-                    seen_ids.add(peer.alert_id)
-                    peers.append(peer)
-
-        return peers
+        return incident
 
     async def _create_incident(
         self,
-        new_alert: Alert,
-        peer_alerts: list[Alert],
-        log_ctx: dict[str, object],
+        all_alerts: list[Alert],
+        triggering_alert: Alert,
+        log_ctx: dict,
     ) -> Incident:
-        """Creates a new Incident from the new alert plus its correlated peers.
+        """Create a new Incident from the correlated Alert group."""
+        now = datetime.now(tz=timezone.utc)
+        entity_type = triggering_alert.entity_type
+        entity_value = triggering_alert.entity_value
 
-        Calls IncidentBuilder to assemble and persist the Incident, then
-        back-assigns the incident_id onto all participating alerts.
+        # Aggregate IOC pivot fields across all alerts.
+        source_ips: list[str] = list({ip for a in all_alerts for ip in a.source_ips})
+        file_hashes: list[str] = list({h for a in all_alerts for h in a.file_hashes})
+        domains: list[str] = list({d for a in all_alerts for d in a.domains})
+        severity = _max_severity([a.severity for a in all_alerts])
 
-        Args:
-            new_alert: The alert that pushed the group over the threshold.
-            peer_alerts: The open peer alerts included in the group.
-            log_ctx: Structured log context dict.
+        title = (
+            f"Correlated {entity_type.value.replace('_', ' ').title()} Alert — "
+            f"{entity_value}"
+        )
+        description = (
+            f"Automatic correlation: {len(all_alerts)} alerts sharing "
+            f"{entity_type.value}={entity_value} within {self._window_minutes} minutes."
+        )
 
-        Returns:
-            The newly created Incident.
+        incident = Incident(
+            incident_id=uuid4(),
+            title=title,
+            description=description,
+            incident_type=IncidentType.UNKNOWN,
+            severity=severity,
+            status=IncidentStatus.OPEN,
+            entity_type=entity_type,
+            entity_value=entity_value,
+            alert_ids=[a.alert_id for a in all_alerts],
+            event_count=len(all_alerts),
+            related_events=[a.event_id for a in all_alerts],
+            source_ips=source_ips,
+            file_hashes=file_hashes,
+            domains=domains,
+            created_at=now,
+            updated_at=now,
+        )
 
-        Raises:
-            IncidentPersistenceError: Incident creation or alert assignment failed.
-        """
-        all_alerts = [new_alert, *peer_alerts]
+        incident = await self._incident_repo.create(incident)
 
-        try:
-            incident = await self._incident_builder.build(alerts=all_alerts)
-        except Exception as exc:
-            logger.error(
-                "IncidentBuilder failed to create incident",
-                extra={**log_ctx, "alert_count": len(all_alerts), "error": str(exc)},
-                exc_info=True,
-            )
-            raise IncidentPersistenceError(alert_id=new_alert.alert_id, cause=exc) from exc
+        # Back-fill incident_id on all sibling alerts (excluding the
+        # triggering alert — that is handled by the caller).
+        for sibling in all_alerts:
+            if sibling.alert_id != triggering_alert.alert_id:
+                await self._alert_service.assign_to_incident(
+                    alert_id=sibling.alert_id,
+                    incident_id=incident.incident_id,
+                )
 
         logger.info(
-            "New incident created from correlated alerts",
+            "New Incident created by correlation.",
             extra={
                 **log_ctx,
                 "incident_id": str(incident.incident_id),
                 "alert_count": len(all_alerts),
-                "severity": incident.severity,
+                "severity": severity.value,
             },
         )
-
-        # Back-assign incident_id onto every alert in the group.
-        await self._assign_incident_to_alerts(
-            alert_ids=[a.alert_id for a in all_alerts],
-            incident_id=incident.incident_id,
-            log_ctx=log_ctx,
-        )
-
         return incident
 
-    async def _extend_incident(
+    async def _append_to_incident(
         self,
-        new_alert: Alert,
-        existing_incident_id: UUID | None,
-        log_ctx: dict[str, object],
-    ) -> Incident | None:
-        """Extends an existing Incident with a new Alert.
+        incident: Incident,
+        alert: Alert,
+        log_ctx: dict,
+    ) -> Incident:
+        """Append a new Alert to an existing open Incident."""
+        updated_alert_ids = incident.alert_ids + [alert.alert_id]
+        updated_event_ids = incident.related_events + [alert.event_id]
 
-        Delegates to IncidentBuilder.extend() and back-assigns the incident_id
-        onto the new alert.
+        # Merge IOC pivot fields.
+        merged_ips = list(set(incident.source_ips) | set(alert.source_ips))
+        merged_hashes = list(set(incident.file_hashes) | set(alert.file_hashes))
+        merged_domains = list(set(incident.domains) | set(alert.domains))
 
-        Args:
-            new_alert: The alert being added to the existing incident.
-            existing_incident_id: The UUID of the incident to extend.  If None
-                (strategy bug), logs an error and returns None.
-            log_ctx: Structured log context dict.
+        new_severity = _max_severity([incident.severity, alert.severity])
+        now = datetime.now(tz=timezone.utc)
 
-        Returns:
-            The updated Incident, or None on strategy/persistence error.
-
-        Raises:
-            IncidentPersistenceError: Incident extension or alert assignment failed.
-        """
-        if existing_incident_id is None:
-            logger.error(
-                "Strategy returned 'extend_incident' but provided no "
-                "existing_incident_id; treating alert as standalone",
-                extra=log_ctx,
-            )
-            return None
-
-        try:
-            incident = await self._incident_builder.extend(
-                incident_id=existing_incident_id,
-                new_alert=new_alert,
-            )
-        except Exception as exc:
-            logger.error(
-                "IncidentBuilder failed to extend incident",
-                extra={
-                    **log_ctx,
-                    "incident_id": str(existing_incident_id),
-                    "error": str(exc),
-                },
-                exc_info=True,
-            )
-            raise IncidentPersistenceError(alert_id=new_alert.alert_id, cause=exc) from exc
+        updated = incident.model_copy(
+            update={
+                "alert_ids": updated_alert_ids,
+                "event_count": incident.event_count + 1,
+                "related_events": updated_event_ids,
+                "source_ips": merged_ips,
+                "file_hashes": merged_hashes,
+                "domains": merged_domains,
+                "severity": new_severity,
+                "updated_at": now,
+            }
+        )
+        updated = await self._incident_repo.update(updated)
 
         logger.info(
-            "Existing incident extended with new alert",
+            "Alert appended to existing Incident.",
             extra={
                 **log_ctx,
-                "incident_id": str(incident.incident_id),
+                "incident_id": str(updated.incident_id),
+                "new_alert_count": len(updated_alert_ids),
             },
         )
-
-        await self._assign_incident_to_alerts(
-            alert_ids=[new_alert.alert_id],
-            incident_id=incident.incident_id,
-            log_ctx=log_ctx,
-        )
-
-        return incident
-
-    async def _assign_incident_to_alerts(
-        self,
-        alert_ids: list[UUID],
-        incident_id: UUID,
-        log_ctx: dict[str, object],
-    ) -> None:
-        """Back-assigns ``incident_id`` onto a list of alerts via AlertService.
-
-        Failures are logged per-alert but do not abort the loop — a partially
-        assigned set of alerts is preferable to a missing Incident record.
-
-        Args:
-            alert_ids: The alert UUIDs to update.
-            incident_id: The Incident to assign.
-            log_ctx: Structured log context dict.
-        """
-        for alert_id in alert_ids:
-            try:
-                await self._alert_service.assign_incident(
-                    alert_id=alert_id,
-                    incident_id=incident_id,
-                )
-            except Exception as exc:
-                logger.error(
-                    "Failed to back-assign incident_id to alert",
-                    extra={
-                        **log_ctx,
-                        "alert_id": str(alert_id),
-                        "incident_id": str(incident_id),
-                        "error": str(exc),
-                    },
-                    exc_info=True,
-                )
+        return updated

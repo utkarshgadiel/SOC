@@ -11,7 +11,7 @@ from pathlib import Path
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from platform.autonomous_ops import (
+from soc_platform.autonomous_ops import (
     append_audit_entries,
     build_playbook_summary,
     choose_playbook_actions,

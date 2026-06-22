@@ -25,6 +25,15 @@ def sanitize_column_name(name: str) -> str:
 
 
 def parse_value(raw: str) -> Any:
+    if raw is None:
+        return None
+
+    if not isinstance(raw, str):
+        if isinstance(raw, float):
+            if math.isnan(raw) or math.isinf(raw):
+                return None
+        return raw
+
     text = raw.strip()
     if text == "":
         return None
@@ -115,6 +124,75 @@ def normalize_record(
         "raw_features": normalized_row,
         "source": {
             "type": "network_flow_csv",
+        },
+    }
+    return event
+
+
+def normalize_enterprise_record(
+    row: dict[str, Any],
+    source_archive: str,
+    source_file: str,
+    record_number: int,
+) -> dict[str, Any]:
+    normalized_row = {
+        sanitize_column_name(key): parse_value(value)
+        for key, value in row.items()
+    }
+
+    raw_label = "MALICIOUS" if normalized_row.get("is_malicious") else "BENIGN"
+    family = "malicious" if normalized_row.get("is_malicious") else "benign"
+    event_timestamp = normalized_row.get("timestamp")
+
+    event = {
+        "@timestamp": event_timestamp,
+        "event": {
+            "id": str(normalized_row.get("event_id") or build_event_id(source_file, record_number, normalized_row)),
+            "category": str(normalized_row.get("event_category") or EVENT_CATEGORY),
+            "dataset": "gadiel_soc_enterprise",
+            "kind": str(normalized_row.get("source_type") or "security_event"),
+            "original_label": raw_label,
+            "outcome": str(normalized_row.get("outcome") or "unknown"),
+            "severity": str(normalized_row.get("severity") or "informational"),
+            "action": str(normalized_row.get("event_action") or ""),
+        },
+        "ingestion": {
+            "record_number": record_number,
+            "source_archive": source_archive,
+            "source_file": source_file,
+        },
+        "labels": {
+            "family": family,
+            "is_malicious": bool(normalized_row.get("is_malicious")),
+            "raw": raw_label,
+        },
+        "metrics": {
+            "destination_port": normalized_row.get("dst_port"),
+            "flow_duration": None,
+            "total_forward_packets": None,
+            "total_backward_packets": None,
+            "total_length_of_forward_packets": normalized_row.get("bytes_out"),
+            "total_length_of_backward_packets": normalized_row.get("bytes_in"),
+            "flow_bytes_per_second": None,
+            "flow_packets_per_second": None,
+            "confidence": normalized_row.get("confidence"),
+        },
+        "raw_features": normalized_row,
+        "source": {
+            "type": str(normalized_row.get("source_type") or "enterprise_jsonl"),
+            "product": str(normalized_row.get("source_product") or ""),
+        },
+        "context": {
+            "asset_id": normalized_row.get("asset_id"),
+            "hostname": normalized_row.get("hostname"),
+            "user": normalized_row.get("user"),
+            "src_ip": normalized_row.get("src_ip"),
+            "dst_ip": normalized_row.get("dst_ip"),
+            "domain": normalized_row.get("domain"),
+            "incident_id": normalized_row.get("incident_id"),
+            "mitre_tactic": normalized_row.get("mitre_tactic"),
+            "mitre_technique": normalized_row.get("mitre_technique"),
+            "message": normalized_row.get("message"),
         },
     }
     return event

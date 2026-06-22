@@ -10,7 +10,7 @@ from pathlib import Path
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from platform.feature_store import connect, fetch_events, fetch_overview
+from soc_platform.feature_store import connect, fetch_events, fetch_overview
 
 
 def build_parser() -> argparse.ArgumentParser:
