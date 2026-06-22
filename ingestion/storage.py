@@ -8,6 +8,10 @@ from pathlib import Path
 from typing import Any, TextIO
 
 
+def _json_line(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=True, default=str) + "\n"
+
+
 def append_opensearch_bulk(handle: TextIO, event: dict[str, Any], index_prefix: str) -> None:
     family = event["labels"]["family"]
     action = {
@@ -16,8 +20,8 @@ def append_opensearch_bulk(handle: TextIO, event: dict[str, Any], index_prefix: 
             "_id": event["event"]["id"],
         }
     }
-    handle.write(json.dumps(action, ensure_ascii=True) + "\n")
-    handle.write(json.dumps(event, ensure_ascii=True) + "\n")
+    handle.write(_json_line(action))
+    handle.write(_json_line(event))
 
 
 def append_topic_envelope(handle: TextIO, event: dict[str, Any], topic: str) -> None:
@@ -26,7 +30,7 @@ def append_topic_envelope(handle: TextIO, event: dict[str, Any], topic: str) -> 
         "key": event["event"]["id"],
         "value": event,
     }
-    handle.write(json.dumps(envelope, ensure_ascii=True) + "\n")
+    handle.write(_json_line(envelope))
 
 
 def build_run_manifest(
@@ -55,5 +59,5 @@ def build_run_manifest(
 
 def write_run_manifest(output_dir: Path, manifest: dict[str, Any]) -> Path:
     path = output_dir / f"ingestion-run-{manifest['run_id']}.json"
-    path.write_text(json.dumps(manifest, indent=2, ensure_ascii=True), encoding="utf-8")
+    path.write_text(json.dumps(manifest, indent=2, ensure_ascii=True, default=str), encoding="utf-8")
     return path

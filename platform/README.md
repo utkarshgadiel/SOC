@@ -11,3 +11,5 @@ Current milestone:
 
 - ingestion and normalization contract in `ingestion/` and `schemas/`
 - storage-ready outputs for OpenSearch and topic-ready outputs for Redpanda
+- Phase 2 SQLite feature store and investigation query tooling
+- Phase 3 safe playbook execution and hashed audit logging

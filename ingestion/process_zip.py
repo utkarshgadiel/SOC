@@ -7,8 +7,8 @@ import csv
 import json
 import sys
 from datetime import UTC, datetime
-import zipfile
 from pathlib import Path
+import zipfile
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -26,6 +26,10 @@ from ingestion.storage import (
     build_run_manifest,
     write_run_manifest,
 )
+
+
+def event_json_line(event: dict[str, object]) -> str:
+    return json.dumps(event, ensure_ascii=True, default=str) + "\n"
 
 
 def iter_csv_entries(zip_path: Path):
@@ -58,6 +62,7 @@ def process_entry(
         topic_path.open("w", encoding="utf-8") as topic_file,
     ):
         reader = csv.DictReader((line.decode("utf-8-sig") for line in handle))
+        print(f"processing {entry.filename} ...")
         for index, row in enumerate(reader, start=1):
             if limit is not None and count >= limit:
                 break
@@ -67,12 +72,14 @@ def process_entry(
                 source_file=entry.filename,
                 record_number=index,
             )
-            output_file.write(json.dumps(event, ensure_ascii=True) + "\n")
+            output_file.write(event_json_line(event))
             append_opensearch_bulk(bulk_file, event, index_prefix=DEFAULT_INDEX_PREFIX)
             append_topic_envelope(topic_file, event, topic=DEFAULT_TOPIC)
             if event["labels"]["is_malicious"]:
                 malicious_count += 1
             count += 1
+            if count % 50000 == 0:
+                print(f"  {entry.filename}: {count} records")
 
     return {
         "source_file": entry.filename,
